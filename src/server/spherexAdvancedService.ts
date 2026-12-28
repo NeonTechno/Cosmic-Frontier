@@ -336,6 +336,21 @@ export interface SpherexHipsSpectrum {
   flagsPolicy: 'reported-not-masked';
   notes: string[];
 }
+
+export interface SpherexHipsTileInfo {
+  source: 'NASA/IPAC IRSA SPHEREx DR1 HiPS All-Sky Mosaic Cube';
+  hipsUrl: string;
+  hipsOrder: number;
+  nside: number;
+  healpixPixel: number;
+  tileDirectory: number;
+  cubeUrl: string;
+  tileSize: number;
+  cubeDepth: number;
+  wavelengthRangeMicrons: [number, number] | null;
+  blankDichroicLayers: number[];
+  coverageNote: string;
+}
 export async function extractSpherexHipsSpectrum(raDeg: number, decDeg: number, apertureRadius = 5, annulusInner = 40, annulusOuter = 60): Promise<SpherexHipsSpectrum> {
   const cacheKey = 'hips-spectrum-' + [raDeg,decDeg,apertureRadius,annulusInner,annulusOuter].map(n=>n.toFixed(7)).join('-');
   const cached = cacheGet<SpherexHipsSpectrum>(cacheKey);
@@ -518,6 +533,36 @@ export async function ingestMpcDistantEtnoCatalog(force=false): Promise<MpcInges
   };
   cacheSet(key,result,12*60*60*1000);
   return result;
+}
+
+/**
+ * Returns lightweight metadata for the HiPS tile covering a sky position.
+ * Does NOT download the FITS cube; useful for all-sky coverage browsing.
+ */
+export async function getSpherexHipsTileInfo(raDeg: number, decDeg: number): Promise<SpherexHipsTileInfo> {
+  if (!Number.isFinite(raDeg) || raDeg < 0 || raDeg >= 360 || !Number.isFinite(decDeg) || decDeg < -90 || decDeg > 90) {
+    throw new Error('Valid ICRS RA/Dec coordinates are required.');
+  }
+  const props = await getSpherexProperties();
+  const waveValues = String(props.data_cube_crval3_arr || '').trim().split(/\s+/).map(Number).filter(Number.isFinite);
+  const order = 5, nside = 1 << order;
+  const coarse = healpixNestedIndex(nside, raDeg, decDeg);
+  const dir = Math.floor(coarse.pixel / 10000) * 10000;
+  const cubeUrl = HIPS_DATA_ROOT + '/Norder' + order + '/Dir' + dir + '/Npix' + coarse.pixel + '_cube.fits';
+  return {
+    source: 'NASA/IPAC IRSA SPHEREx DR1 HiPS All-Sky Mosaic Cube',
+    hipsUrl: HIPS_ROOT,
+    hipsOrder: order,
+    nside,
+    healpixPixel: coarse.pixel,
+    tileDirectory: dir,
+    cubeUrl,
+    tileSize: SPHEREX_HIPS_TILE_SIZE,
+    cubeDepth: SPHEREX_HIPS_CUBE_DEPTH,
+    wavelengthRangeMicrons: waveValues.length >= 2 ? [waveValues[0], waveValues[waveValues.length - 1]] : null,
+    blankDichroicLayers: [50, 51],
+    coverageNote: 'HiPS tile metadata only. Download the FITS cube via the spectrum endpoint for pixel data.',
+  };
 }
 
 export async function fetchSpherexEpsfAtPosition(raDeg:number,decDeg:number):Promise<SpherexEpsfResult>{

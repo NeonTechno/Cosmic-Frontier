@@ -42,7 +42,7 @@ import {
   lookupLiveGalaxyInNed,
 } from './src/server/liveSpaceDataService.ts';
 import { fetchHorizonsObserverEphemeris, HORIZONS_OBSERVER_TARGETS } from './src/server/horizonsService.ts';
-import { extractSpherexHipsSpectrum, fetchSpherexEpsfAtPosition, ingestMpcDistantEtnoCatalog } from './src/server/spherexAdvancedService.ts';
+import { extractSpherexHipsSpectrum, fetchSpherexEpsfAtPosition, getSpherexHipsTileInfo, ingestMpcDistantEtnoCatalog } from './src/server/spherexAdvancedService.ts';
 const require = createRequire(import.meta.url);
 const exoplanetArchive = require('./src/cosmic-frontier/data/catalogs/confirmed-exoplanets.json');
 const galaxyArchive = require('./src/cosmic-frontier/data/catalogs/deep-sky-galaxies.json');
@@ -906,6 +906,22 @@ app.get('/api/spherex/hips-cube', async (req: Request, res: Response) => {
     res.json(result);
   } catch (error) {
     res.status(502).json({ error: error instanceof Error ? error.message : 'SPHEREx HiPS cube extraction failed.', source: 'NASA/IPAC IRSA' });
+  }
+});
+
+// SPHEREx: lightweight HiPS tile metadata for all-sky coverage browsing (no FITS download).
+app.get('/api/spherex/hips-tile', async (req: Request, res: Response) => {
+  const ra = finiteNumberOrNull(req.query.ra);
+  const dec = finiteNumberOrNull(req.query.dec);
+  if (ra === null || dec === null || ra < 0 || ra >= 360 || dec < -90 || dec > 90) {
+    res.status(400).json({ error: 'Valid ICRS RA (0–360°) and Dec (−90–90°) are required.' });
+    return;
+  }
+  try {
+    const result = await getSpherexHipsTileInfo(ra, dec);
+    res.json(result);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'SPHEREx HiPS tile lookup failed.', source: 'NASA/IPAC IRSA' });
   }
 });
 
