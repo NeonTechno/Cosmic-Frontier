@@ -58,6 +58,7 @@ import {
   ShieldCheck,
   ShieldAlert,
   Loader2,
+  Globe,
 } from 'lucide-react';
 import { exportHighResAstronomicalMap, exportGenericCanvasPNG } from '../../science/spherexExport.ts';
 import { DownloadViewModal } from './DownloadViewModal.tsx';
@@ -65,6 +66,7 @@ import { FreezePaneButton } from '../common/FreezePaneButton.tsx';
 import { useTheme } from '../../context/ThemeContext.tsx';
 import { SpherexDataCollectionGuide } from './SpherexDataCollectionGuide.tsx';
 import { SpherexAdvancedWorkflows } from './SpherexAdvancedWorkflows.tsx';
+import { SpherexAllSkyBrowser } from './SpherexAllSkyBrowser.tsx';
 import { createSpherexDemoObservation, createSpherexDemoObservations } from './spherexDemoData.ts';
 
 interface SpherexViewerProps {
@@ -92,7 +94,7 @@ export const SpherexViewer: React.FC<SpherexViewerProps> = ({
   const [selectedEpochIdx, setSelectedEpochIdx] = useState<number>(0);
   const [selectedBandId, setSelectedBandId] = useState<number>(SPHEREX_BANDS[54]?.bandId || 55);
   const [selectedDetectorBand, setSelectedDetectorBand] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'single' | 'signal-analysis' | 'compare' | 'timelapse' | 'difference' | 'sed' | 'psf' | 'hips'>('single');
+  const [activeTab, setActiveTab] = useState<'single' | 'signal-analysis' | 'compare' | 'timelapse' | 'difference' | 'sed' | 'psf' | 'hips' | 'allsky'>('single');
   const [panesFrozen, setPanesFrozen] = useState<boolean>(true);
   const [isSearchingLive, setIsSearchingLive] = useState<boolean>(false);
   const [liveSearchError, setLiveSearchError] = useState<string | null>(null);
@@ -814,6 +816,7 @@ export const SpherexViewer: React.FC<SpherexViewerProps> = ({
               {activeTab === 'sed' && 'SED Spectrum (102 LVF Bands)'}
               {activeTab === 'psf' && 'Spatial PSF Calibration'}
               {activeTab === 'hips' && 'HiPS Cube Spectroscopy'}
+              {activeTab === 'allsky' && 'All-Sky HiPS Browser'}
             </span>
           </div>
 
@@ -975,6 +978,20 @@ export const SpherexViewer: React.FC<SpherexViewerProps> = ({
           >
             <Activity className="h-3.5 w-3.5" />
             <span>HiPS Cube</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('allsky')}
+            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg transition ${
+              activeTab === 'allsky'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : isLight
+                  ? 'text-slate-700 hover:text-slate-950 hover:bg-slate-200/80 font-semibold'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            <span>All-Sky Browser</span>
           </button>
 
           <button
@@ -1708,6 +1725,7 @@ export const SpherexViewer: React.FC<SpherexViewerProps> = ({
 
       {activeTab === 'psf' && <SpherexAdvancedWorkflows mode="psf" />}
       {activeTab === 'hips' && <SpherexAdvancedWorkflows mode="hips" />}
+      {activeTab === 'allsky' && <SpherexAllSkyBrowser />}
 
       {/* High-Resolution Astronomical Map Export Modal */}
       <DownloadViewModal
