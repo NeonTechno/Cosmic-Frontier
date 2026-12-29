@@ -6,7 +6,7 @@ This package provides an offline-testable, provenance-first scientific workflow 
 
 | Workflow | Retrieval / input | Output |
 |---|---|---|
-| SPHEREx archive discovery | NASA/IPAC IRSA SIAv2 CSV, DR1/QR3 wide and deep collections | Observation metadata, query parameters, response hashes, original product URLs |
+| SPHEREx archive discovery | NASA/IPAC IRSA SIAv2 CSV or VOTable, DR1/QR3 wide and deep collections | Observation metadata, query parameters, detected response format, response hashes, original product URLs |
 | Gaia cross-match input | ESA Gaia DR3 TAP cone search | Source astrometry, photometry, query and response hash |
 | Distant TNO catalogue | IAU Minor Planet Center `distant_extended.json.gz` | Raw catalogue snapshot plus filtered bound eTNO orbital records |
 | ETNO statistics | Retrieved MPC eTNO JSON | Seeded Monte Carlo longitude-of-perihelion and orbital-pole null diagnostics |
@@ -31,6 +31,17 @@ SPHEREx metadata around a sky position:
 python -m science.pipeline collect-spherex --ra 60.8109955 --dec 51.3404038 --radius 0.03
 ```
 
+Request VOTable explicitly when desired:
+
+```bash
+python -m science.pipeline collect-spherex \
+  --ra 60.8109955 --dec 51.3404038 --radius 0.03 \
+  --collections spherex_dr1 spherex_qr3 \
+  --response-format VOTABLE
+```
+
+The collector requests CSV by default but detects VOTable/XML responses even when the archive ignores the requested format. It saves the original response bytes with a `.csv` or `.xml` suffix, records the detected format and content type, and rejects HTML or JSON error payloads instead of misparsing them. Only the four supported SPHEREx DR1/QR3 collections are accepted. Transient archive and network failures are retried with bounded backoff.
+
 Gaia DR3 sources around the same position:
 
 ```bash
@@ -43,7 +54,18 @@ MPC distant-object catalogue:
 python -m science.pipeline collect-mpc
 ```
 
-Collectors write under `data/science/` by default. Raw source payloads and processed JSON are kept separately. Each retrieved payload receives a SHA-256 hash and UTC retrieval timestamp. The SPHEREx collector retrieves SIAv2 metadata only; it does not claim that metadata is an image measurement.\n\nDownload a selected official IRSA product using its `accessUrl` from the SPHEREx JSON result:\n\n```bash\npython -m science.fits_download \\\n  --url 'PASTE_IRSA_ACCESS_URL_HERE' \\\n  --ra 60.8109955 --dec 51.3404038 --size 64 \\\n  --out data/spherex/incoming/dr1/target_cutout.fits\n```\n\nThe downloader only accepts HTTPS IRSA product URLs, adds the coordinate cutout parameters, enforces a 100 MB response limit, checks the FITS signature (including gzip products), and writes a SHA-256 sidecar manifest. It rejects HTML/error pages rather than saving them as FITS.
+Collectors write under `data/science/` by default. Raw source payloads and processed JSON are kept separately. Each retrieved payload receives a SHA-256 hash and UTC retrieval timestamp. The SPHEREx collector retrieves SIAv2 metadata only; it does not claim that metadata is an image measurement.
+
+Download a selected official IRSA product using its `accessUrl` from the SPHEREx JSON result:
+
+```bash
+python -m science.fits_download \
+  --url 'PASTE_IRSA_ACCESS_URL_HERE' \
+  --ra 60.8109955 --dec 51.3404038 --size 64 \
+  --out data/spherex/incoming/dr1/target_cutout.fits
+```
+
+The downloader only accepts HTTPS IRSA product URLs, adds the coordinate cutout parameters, enforces a 100 MB response limit, checks the FITS signature (including gzip products), and writes a SHA-256 sidecar manifest. It rejects HTML/error pages rather than saving them as FITS.
 
 ## Run analyses
 
@@ -71,7 +93,7 @@ FITS analysis is deliberately described as a diagnostic aperture sum, not calibr
 python -m unittest discover -s tests_science -v
 ```
 
-Tests use small deterministic fixtures and do not need network access or real NASA data.
+Tests use small deterministic fixtures and do not need network access or real NASA data. CSV and VOTable fixtures are synthetic; they are not archive measurements.
 
 ## Scientific integrity rules
 
@@ -85,7 +107,7 @@ Tests use small deterministic fixtures and do not need network access or real NA
 ## Next integration milestones
 
 1. Add a typed Node-to-Python worker/API boundary with job IDs and bounded input/output sizes.
-2. Add a validated FITS product downloader with per-product checksum, file-size cap, retry policy and persistent object storage.
+2. Add persistent object storage for validated FITS products and their manifests.
 3. Add SPHEREx variance-aware aperture/PSF photometry only after detector calibration and quality-flag semantics are verified against IRSA reference products.
 4. Integrate OSSOS or another fully characterized survey simulator only after pinning its source version, licensing review, and independent validation.
 5. Expose analysis provenance, assumptions and downloadable manifests in the Cosmic Lab research UI.
