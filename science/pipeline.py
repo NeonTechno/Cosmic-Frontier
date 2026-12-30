@@ -16,6 +16,7 @@ import math
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ import numpy as np
 MPC_URL = "https://minorplanetcenter.net/Extended_Files/distant_extended.json.gz"
 IRSA_SIA_URL = "https://irsa.ipac.caltech.edu/SIA"
 GAIA_TAP_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
+SPHEREX_COLLECTIONS = {"spherex_dr1", "spherex_dr1_deep", "spherex_qr3", "spherex_qr3_deep"}
 ALLOWED_ARCHIVE_HOSTS = {"irsa.ipac.caltech.edu", "minorplanetcenter.net", "www.minorplanetcenter.net", "gea.esac.esa.int"}
 
 
@@ -45,16 +47,37 @@ def write_json(path: Path, payload: Any) -> None:
     temporary.replace(path)
 
 
-def fetch_url(url: str, timeout: int = 45, max_bytes: int = 250 * 1024 * 1024) -> tuple[bytes, dict[str, str]]:
+def fetch_url(
+    url: str,
+    timeout: int = 45,
+    max_bytes: int = 250 * 1024 * 1024,
+    retries: int = 0,
+) -> tuple[bytes, dict[str, str]]:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname not in ALLOWED_ARCHIVE_HOSTS:
         raise ValueError(f"Refusing non-HTTPS or non-allowlisted archive URL: {url}")
-    request = urllib.request.Request(url, headers={"User-Agent": "BlackStarOrbit-Research/1.0", "Accept": "*/*"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        data = response.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise ValueError(f"Response exceeded safety limit ({max_bytes} bytes)")
-        return data, {k.lower(): v for k, v in response.headers.items()}
+    if not isinstance(retries, int) or retries < 0:
+        raise ValueError("retries must be a non-negative integer")
+
+    for attempt in range(retries + 1):
+        request = urllib.request.Request(url, headers={"User-Agent": "BlackStarOrbit-Research/1.0", "Accept": "*/*"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = response.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError(f"Response exceeded safety limit ({max_bytes} bytes)")
+                return data, {k.lower(): v for k, v in response.headers.items()}
+        except urllib.error.HTTPError as exc:
+            if exc.code in {429, 500, 502, 503, 504} and attempt < retries:
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt < retries:
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError("unreachable archive retry state")
 
 
 def finite_float(value: Any) -> float | None:
@@ -63,6 +86,98 @@ def finite_float(value: Any) -> float | None:
         return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
+
+
+def _text_value(value: Any) -> str | None:
+    if value is None or np.ma.is_masked(value):
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    text = str(value).strip()
+    return text or None
+
+
+def detect_sia_response_format(body: bytes | str, content_type: str = "") -> str:
+    if isinstance(body, str):
+        text = body
+    else:
+        text = body.decode("utf-8-sig", errors="replace")
+    stripped = text.lstrip()
+    prefix = stripped[:4000].lower()
+    media_type = content_type.lower()
+    if "votable" in media_type or "xml" in media_type or stripped.startswith("<?xml") or "<votable" in prefix:
+        return "VOTABLE"
+    if "text/html" in media_type or prefix.startswith("<!doctype html") or prefix.startswith("<html"):
+        raise ValueError("IRSA returned an HTML error page instead of tabular archive data")
+    if prefix.startswith("{") or prefix.startswith("["):
+        raise ValueError("IRSA returned JSON instead of the requested tabular archive data")
+    return "CSV"
+
+
+def parse_votable_rows(body: bytes | str) -> list[dict[str, str]]:
+    raw = body.encode("utf-8") if isinstance(body, str) else body
+    try:
+        from astropy.io.votable import parse as parse_votable
+    except ImportError as exc:
+        raise RuntimeError("Install requirements-science.txt to parse IRSA VOTable responses") from exc
+    try:
+        votable = parse_votable(io.BytesIO(raw))
+    except Exception as exc:
+        raise ValueError(f"Could not parse IRSA VOTable/XML response: {exc}") from exc
+    table = votable.get_first_table()
+    if table is None:
+        raise ValueError("IRSA VOTable response did not contain a table")
+    field_names = [name for name in (field.name or field.ID for field in table.fields) if name]
+    if not field_names:
+        raise ValueError("IRSA VOTable response did not contain named fields")
+    rows: list[dict[str, str]] = []
+    for record in table.array:
+        row: dict[str, str] = {}
+        for index, field in enumerate(table.fields):
+            name = field.name or field.ID
+            if name:
+                row[name.lower()] = _text_value(record[index]) or ""
+        rows.append(row)
+    return rows
+
+
+def parse_sia_response(body: bytes | str, content_type: str = "") -> list[dict[str, str]]:
+    response_format = detect_sia_response_format(body, content_type)
+    if response_format == "VOTABLE":
+        return parse_votable_rows(body)
+    text = body.decode("utf-8-sig", errors="replace") if isinstance(body, bytes) else body
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return []
+    return [
+        {(key or "").lstrip("\ufeff").strip().lower(): value or "" for key, value in row.items()}
+        for row in reader
+    ]
+
+
+def normalize_sia_observation(row: dict[str, Any], collection: str) -> dict[str, Any] | None:
+    if (_text_value(row.get("dataproduct_type")) or "").lower() != "image":
+        return None
+    access_url = _text_value(row.get("access_url"))
+    if not access_url:
+        return None
+    return {
+        "obsId": _text_value(row.get("obs_id")),
+        "collection": _text_value(row.get("obs_collection")) or collection,
+        "bandpass": _text_value(row.get("energy_bandpassname")),
+        "raDeg": finite_float(row.get("s_ra")),
+        "decDeg": finite_float(row.get("s_dec")),
+        "startMJD": finite_float(row.get("t_min")),
+        "endMJD": finite_float(row.get("t_max")),
+        "wavelengthMinM": finite_float(row.get("em_min")),
+        "wavelengthMaxM": finite_float(row.get("em_max")),
+        "exposureSeconds": finite_float(row.get("t_exptime")),
+        "pixelScaleArcsec": finite_float(row.get("s_pixel_scale")),
+        "calibLevel": finite_float(row.get("calib_level")),
+        "accessUrl": access_url,
+        "accessFormat": _text_value(row.get("access_format")),
+        "source": "NASA/IPAC IRSA SIAv2",
+    }
 
 
 def mpc_rows(payload: Any) -> list[dict[str, Any]]:
@@ -110,7 +225,7 @@ def normalize_etnos(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def collect_mpc(output_dir: Path) -> dict[str, Any]:
-    raw, headers = fetch_url(MPC_URL)
+    raw, headers = fetch_url(MPC_URL, retries=2)
     decoded = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
     payload = json.loads(decoded.decode("utf-8"))
     rows = mpc_rows(payload)
@@ -138,47 +253,64 @@ def collect_mpc(output_dir: Path) -> dict[str, Any]:
     return result
 
 
-def collect_spherex(ra: float, dec: float, radius: float, output_dir: Path, collections: list[str]) -> dict[str, Any]:
+def collect_spherex(
+    ra: float,
+    dec: float,
+    radius: float,
+    output_dir: Path,
+    collections: list[str],
+    response_format: str = "CSV",
+) -> dict[str, Any]:
     if not (0 <= ra < 360 and -90 <= dec <= 90 and 0 < radius <= 1):
         raise ValueError("Require 0<=RA<360, -90<=Dec<=90 and 0<radius<=1 degree")
+    response_format = response_format.upper()
+    if response_format not in {"CSV", "VOTABLE"}:
+        raise ValueError("response_format must be CSV or VOTABLE")
+    if not collections or any(collection not in SPHEREX_COLLECTIONS for collection in collections):
+        raise ValueError("collections must be selected from the supported SPHEREx DR1/QR3 collections")
     rows: list[dict[str, Any]] = []
     raw_responses = []
     for collection in collections:
         params = urllib.parse.urlencode({
             "COLLECTION": collection,
             "POS": f"CIRCLE {ra:.7f} {dec:.7f} {radius:.6f}",
-            "RESPONSEFORMAT": "CSV",
+            "RESPONSEFORMAT": response_format,
             "MAXREC": "5000",
         })
-        body, _ = fetch_url(f"{IRSA_SIA_URL}?{params}", timeout=30, max_bytes=25 * 1024 * 1024)
-        raw_text = body.decode("utf-8", errors="replace")
-        raw_responses.append({"collection": collection, "sha256": sha256_bytes(body), "body": raw_text})
-        if raw_text.lstrip().startswith("<?xml") or "<VOTABLE" in raw_text[:500].upper():
-            raise ValueError(f"{collection}: IRSA returned VOTable XML; this collector currently expects CSV and will not silently misparse it")
-        for row in csv.DictReader(io.StringIO(raw_text)):
-            if (row.get("dataproduct_type") or "").lower() != "image" or not row.get("access_url"):
-                continue
-            rows.append({
-                "obsId": row.get("obs_id"),
-                "collection": row.get("obs_collection") or collection,
-                "bandpass": row.get("energy_bandpassname"),
-                "raDeg": finite_float(row.get("s_ra")),
-                "decDeg": finite_float(row.get("s_dec")),
-                "startMJD": finite_float(row.get("t_min")),
-                "endMJD": finite_float(row.get("t_max")),
-                "wavelengthMinM": finite_float(row.get("em_min")),
-                "wavelengthMaxM": finite_float(row.get("em_max")),
-                "exposureSeconds": finite_float(row.get("t_exptime")),
-                "accessUrl": row.get("access_url"),
-                "accessFormat": row.get("access_format"),
-                "source": "NASA/IPAC IRSA SIAv2",
-            })
+        body, headers = fetch_url(
+            f"{IRSA_SIA_URL}?{params}",
+            timeout=30,
+            max_bytes=25 * 1024 * 1024,
+            retries=2,
+        )
+        content_type = headers.get("content-type", "")
+        detected_format = detect_sia_response_format(body, content_type)
+        parsed_rows = parse_sia_response(body, content_type)
+        raw_responses.append({
+            "collection": collection,
+            "sha256": sha256_bytes(body),
+            "body": body,
+            "format": detected_format,
+            "contentType": content_type or None,
+        })
+        for row in parsed_rows:
+            record = normalize_sia_observation(row, collection)
+            if record is not None:
+                rows.append(record)
     rows.sort(key=lambda row: row["startMJD"] if row["startMJD"] is not None else float("inf"))
     result = {
         "schemaVersion": 1, "dataset": "SPHEREx SIAv2 observation metadata",
         "sourceUrl": IRSA_SIA_URL, "retrievedAtUTC": utc_now(),
-        "query": {"raDeg": ra, "decDeg": dec, "radiusDeg": radius, "collections": collections},
-        "responseHashes": [{"collection": item["collection"], "sha256": item["sha256"]} for item in raw_responses],
+        "query": {"raDeg": ra, "decDeg": dec, "radiusDeg": radius, "collections": collections, "responseFormat": response_format},
+        "responseHashes": [
+            {
+                "collection": item["collection"],
+                "sha256": item["sha256"],
+                "format": item["format"],
+                "contentType": item["contentType"],
+            }
+            for item in raw_responses
+        ],
         "observationCount": len(rows), "records": rows,
         "scientificCaveat": "SIAv2 metadata records are not pixel measurements. Download and validate the referenced FITS product before performing image analysis.",
     }
@@ -186,7 +318,8 @@ def collect_spherex(ra: float, dec: float, radius: float, output_dir: Path, coll
     raw_dir = output_dir / "raw" / "spherex"
     raw_dir.mkdir(parents=True, exist_ok=True)
     for item in raw_responses:
-        (raw_dir / f"{item['collection']}_{item['sha256'][:12]}.csv").write_text(item["body"], encoding="utf-8")
+        suffix = ".xml" if item["format"] == "VOTABLE" else ".csv"
+        (raw_dir / f"{item['collection']}_{item['sha256'][:12]}{suffix}").write_bytes(item["body"])
     return result
 
 
@@ -199,7 +332,7 @@ def collect_gaia(ra: float, dec: float, radius_arcmin: float, output_dir: Path, 
         f"WHERE 1=CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.8f},{dec:.8f},{radius_arcmin/60:.8f}))"
     )
     params = urllib.parse.urlencode({"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql})
-    body, _ = fetch_url(f"{GAIA_TAP_URL}?{params}", timeout=60, max_bytes=50 * 1024 * 1024)
+    body, _ = fetch_url(f"{GAIA_TAP_URL}?{params}", timeout=60, max_bytes=50 * 1024 * 1024, retries=2)
     payload = json.loads(body.decode("utf-8"))
     fields = [item.get("name") for item in payload.get("metadata", [])]
     records = [dict(zip(fields, row)) for row in payload.get("data", [])]
@@ -349,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
     sx.add_argument("--ra", type=float, required=True); sx.add_argument("--dec", type=float, required=True)
     sx.add_argument("--radius", type=float, default=0.03); sx.add_argument("--out", type=Path, default=Path("data/science"))
     sx.add_argument("--collections", nargs="+", default=["spherex_dr1", "spherex_dr1_deep", "spherex_qr3", "spherex_qr3_deep"])
+    sx.add_argument("--response-format", choices=["CSV", "VOTABLE", "csv", "votable"], default="CSV")
     gaia = sub.add_parser("collect-gaia")
     gaia.add_argument("--ra", type=float, required=True); gaia.add_argument("--dec", type=float, required=True)
     gaia.add_argument("--radius-arcmin", type=float, default=4); gaia.add_argument("--out", type=Path, default=Path("data/science"))
@@ -364,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "collect-mpc":
             result = collect_mpc(args.out); print(f"Retrieved {result['sourceRecordCount']} MPC rows; selected {result['selectedEtnoCount']} eTNOs.")
         elif args.command == "collect-spherex":
-            result = collect_spherex(args.ra, args.dec, args.radius, args.out, args.collections); print(f"Retrieved {result['observationCount']} SPHEREx metadata rows.")
+            result = collect_spherex(args.ra, args.dec, args.radius, args.out, args.collections, args.response_format); print(f"Retrieved {result['observationCount']} SPHEREx metadata rows.")
         elif args.command == "collect-gaia":
             result = collect_gaia(args.ra, args.dec, args.radius_arcmin, args.out); print(f"Retrieved {result['recordCount']} Gaia DR3 sources.")
         elif args.command == "analyze-etnos":

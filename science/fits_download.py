@@ -25,7 +25,7 @@ def build_cutout_url(access_url: str, ra: float, dec: float, size_pixels: int) -
 
 def download_fits(access_url: str, ra: float, dec: float, size_pixels: int, output: Path) -> dict:
     url = build_cutout_url(access_url, ra, dec, size_pixels)
-    payload, headers = fetch_url(url, timeout=60, max_bytes=100 * 1024 * 1024)
+    payload, headers = fetch_url(url, timeout=60, max_bytes=100 * 1024 * 1024, retries=2)
     is_gzip = payload[:2] == b"\x1f\x8b"
     try:
         uncompressed = gzip.decompress(payload) if is_gzip else payload
